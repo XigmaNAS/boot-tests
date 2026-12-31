@@ -1,5 +1,7 @@
 # XigmaNAS boot tests
 
+[![Boot test](https://github.com/XigmaNAS/boot-tests/actions/workflows/boot-test.yml/badge.svg)](https://github.com/XigmaNAS/boot-tests/actions/workflows/boot-test.yml)
+
 Boots the published [XigmaNAS](https://github.com/XigmaNAS/xigmanas) images in QEMU on GitHub Actions.
 
 | Image | Firmware |
@@ -26,11 +28,26 @@ The guest runs in a private user mode network without access to the outside.
 A virtual machine says nothing about real disk controllers or network cards, and the
 `embedded` and `full` images are not tested.
 
+## Read the result
+
+The summary of a run has one row per image and, below it, every check:
+
+| Label | Meaning |
+|---|---|
+| `OK` | the check passed |
+| `FAIL` | the image is not as expected, the run is red |
+| `WARN` | PHP logged a warning on a page, the run stays green |
+
+PHP does not log errors in XigmaNAS. The test switches the log on inside the virtual machine
+only, and raises one warning on purpose to make sure the log works.
+
 ## Run it
 
-**Actions → Boot test → Run workflow**, with the name of a release or empty for the newest
-nightly builds. It also runs once a day. GitHub disables the daily run of a repository
-without activity for 60 days.
+It starts by itself when a new nightly build has been published, and once a day. GitHub
+disables the daily run of a repository without activity for 60 days.
+
+By hand: **Actions → Boot test → Run workflow**, with the name of a release or empty for the
+newest nightly builds.
 
 On a Linux computer with QEMU:
 
