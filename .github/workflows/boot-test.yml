@@ -47,7 +47,7 @@ jobs:
           - { media: usb, firmware: bios, asset: '*-LiveUSB-MBR-*.img.gz' }
           - { media: usb, firmware: uefi, asset: '*-LiveUSB-GPT-*.img.gz' }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install QEMU
         run: |
           sudo apt-get update -qq
@@ -76,7 +76,7 @@ jobs:
         run: |
           bsdtar -tf image/*.iso > files.txt
           ! grep -i 'if_wg' files.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: ${{ matrix.tag }}-${{ matrix.boot.media }}-${{ matrix.boot.firmware }}
@@ -89,8 +89,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: results
       - name: Publish the screenshots and write the report
@@ -112,7 +112,7 @@ jobs:
           git add -A
           git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "Screenshots of run $RUN"
           git push -qf "$url" ci-screenshots
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: report
           path: report.html
