@@ -1,0 +1,118 @@
+name: Boot test
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release of XigmaNAS/xigmanas to test, empty: the newest nightly of 15.2 and 14.5'
+        required: false
+  schedule:
+    - cron: '17 5 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  releases:
+    runs-on: ubuntu-24.04
+    outputs:
+      tags: ${{ steps.find.outputs.tags }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$TAG" ]; then
+            tags=$(jq -cn --arg t "$TAG" '[$t]')
+          else
+            tags=$(gh api 'repos/XigmaNAS/xigmanas/releases?per_page=100' |
+              jq -c '[.[] | select(.draft | not) | .tag_name] as $all |
+                [("15.2", "14.5") as $v | $all | map(select(startswith("Nightly_Builds-" + $v + ".")))
+                 | sort_by(split(".") | last | tonumber) | last | select(. != null)]')
+          fi
+          [ "$tags" != '[]' ] || { echo 'no release found'; exit 1; }
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+  boot:
+    needs: releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.releases.outputs.tags) }}
+        boot:
+          - { media: cdrom, firmware: bios, asset: '*-LiveCD-[0-9]*.iso' }
+          - { media: usb, firmware: bios, asset: '*-LiveUSB-MBR-*.img.gz' }
+          - { media: usb, firmware: uefi, asset: '*-LiveUSB-GPT-*.img.gz' }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends qemu-system-x86 ovmf libarchive-tools
+      - name: Allow KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Download the image and check its sum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ matrix.tag }}
+          ASSET: ${{ matrix.boot.asset }}
+        run: |
+          mkdir image && cd image
+          gh release download "$TAG" -R XigmaNAS/xigmanas -p "$ASSET" -p '*CHECKSUM'
+          sha512sum --check --ignore-missing ./*CHECKSUM
+      - name: No WireGuard module on the CD
+        if: matrix.boot.media == 'cdrom'
+        run: |
+          bsdtar -tf image/*.iso > files.txt
+          ! grep -i 'if_wg' files.txt
+      - name: Boot and check the WebGUI
+        run: |
+          if [ "${{ matrix.boot.media }}" = usb ]; then gunzip image/*.img.gz; fi
+          image=$(find image -name '*.iso' -o -name '*.img')
+          python3 boot_test.py "$image" --media ${{ matrix.boot.media }} --firmware ${{ matrix.boot.firmware }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.tag }}-${{ matrix.boot.media }}-${{ matrix.boot.firmware }}
+          path: result/
+
+  report:
+    needs: boot
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - name: Publish the screenshots and write the report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          base="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/ci-screenshots/runs/$RUN"
+          python3 report.py results --images "$base" --summary "$GITHUB_STEP_SUMMARY" --html report.html
+          # the branch has one commit only, with the screenshots of the last 20 runs
+          url="https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git"
+          git clone -q --depth 1 -b ci-screenshots "$url" shots 2>/dev/null || mkdir shots
+          rm -rf shots/.git
+          mkdir -p "shots/runs/$RUN"
+          (cd results && find . -name '*.png' -exec cp --parents {} "../shots/runs/$RUN/" \;)
+          (cd shots/runs && ls | sort -t- -k1,1n -k2,2n | head -n -20 | xargs -r rm -rf)
+          cd shots
+          git init -q -b ci-screenshots
+          git add -A
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "Screenshots of run $RUN"
+          git push -qf "$url" ci-screenshots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: report.html
