@@ -23,7 +23,7 @@ def qemu_command(args, monitor, port):
         cmd += ['-cdrom', args.image, '-boot', 'd']
     else:
         cmd += ['-drive', 'if=none,id=d0,format=raw,snapshot=on,file=' + args.image,
-                '-device', 'qemu-xhci', '-device', 'usb-storage,drive=d0,bootindex=0']
+                '-device', 'usb-ehci,id=usb', '-device', 'usb-storage,bus=usb.0,drive=d0,bootindex=0']
     return cmd, kvm
 
 
