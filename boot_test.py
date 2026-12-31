@@ -4,7 +4,7 @@
 The guest gets a private user mode network 192.168.1.0/24 without any access to the
 outside, so XigmaNAS answers on its factory address 192.168.1.250.
 """
-import argparse, http.client, json, os, socket, struct, subprocess, sys, time, zlib
+import argparse, html, http.client, json, os, re, socket, struct, subprocess, sys, time, urllib.parse, zlib
 
 REMOVED_PAGES = ['services_wireguard.php', 'services_ntpd.php', 'webterminal.php']
 
@@ -79,6 +79,131 @@ def get(port, path):
         c.close()
 
 
+def sendkeys(monitor, *keys):
+    """Type on the console of the guest."""
+    for key in keys:
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(20)
+                s.connect(monitor)
+                s.sendall(('sendkey %s\n' % key).encode())
+                time.sleep(1)
+        except OSError as error:
+            print('cannot type: %s' % error)
+
+
+class WebGUI:
+    """A logged in administrator, with the factory password of XigmaNAS."""
+
+    def __init__(self, port):
+        self.port, self.cookies = port, {}
+
+    def request(self, path, form=None):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=180)
+        headers = {'Host': '192.168.1.250'}
+        if self.cookies:
+            headers['Cookie'] = '; '.join('%s=%s' % item for item in self.cookies.items())
+        if form is not None:
+            form = urllib.parse.urlencode(form)
+            headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        try:
+            c.request('GET' if form is None else 'POST', path, form, headers)
+            r = c.getresponse()
+            for name, value in r.getheaders():
+                if name.lower() == 'set-cookie':
+                    cookie, _, content = value.split(';')[0].partition('=')
+                    self.cookies[cookie] = content
+            return r.status, r.getheader('Location', ''), r.read().decode('utf-8', 'replace')
+        finally:
+            c.close()
+
+    def login(self):
+        self.cookies = {}
+        status, location, _ = self.request('/login.php', {'username': 'admin', 'password': 'xigmanas'})
+        return status == 302 and 'index.php' in location
+
+    def execute(self, field, value):
+        """Run a shell or PHP command on the page Tools > Command, return what it prints."""
+        page = self.request('/exec.php')[2]
+        token = re.search(r'name="authtoken"[^>]*value="([^"]+)"|value="([^"]+)"[^>]*name="authtoken"', page)
+        if not token:
+            return ''
+        form = {field: value, 'authtoken': token.group(1) or token.group(2), 'submit': 'Execute'}
+        output = re.search(r'<pre class="cmdoutput">(.*?)</pre>', self.request('/exec.php', form)[2], re.S)
+        return html.unescape(output.group(1)) if output else ''
+
+
+PHP_LOG = '/tmp/php_errors.log'
+
+
+def record_php_errors(gui, monitor):
+    """XigmaNAS neither shows nor logs PHP errors: switch the log on in the test machine only.
+
+    A warning is raised on purpose, the check is only worth something when it arrives.
+    """
+    gui.execute('txtCommand', "printf 'log_errors = on\\nerror_log = %s\\n' >> /usr/local/etc/php.ini" % PHP_LOG)
+    for _ in range(3):
+        sendkeys(monitor, 'ret', '1', '1', 'ret')   # console menu: 11) Restart WebGUI
+        time.sleep(45)
+        try:
+            if gui.login():
+                gui.execute('txtPHPCommand', 'trigger_error("boot-test-canary", E_USER_WARNING);')
+                if 'boot-test-canary' in gui.execute('txtCommand', 'cat ' + PHP_LOG):
+                    return True
+        except (OSError, http.client.HTTPException):
+            pass
+    return False
+
+
+def visit_pages(gui):
+    """Open every page which is linked, without parameters and without sending a form."""
+    seen, todo, broken = set(), ['index.php'], []
+    while todo:
+        name = todo.pop(0)
+        if name in seen or name == 'logout.php':
+            continue
+        seen.add(name)
+        try:
+            status, location, page = gui.request('/' + name)
+        except (OSError, http.client.HTTPException) as error:
+            broken.append('%s (%s)' % (name, type(error).__name__))
+            continue
+        if status >= 400 or (status == 200 and '<html' in page and '</html>' not in page):
+            broken.append('%s (%d)' % (name, status))
+        if status == 302 and 'login.php' in location:
+            broken.append('%s (session lost)' % name)
+            gui.login()
+        todo += [n for n in re.findall(r'href="/?([A-Za-z0-9_-]+\.php)"', page) if n not in seen]
+    return seen, broken
+
+
+def check_webgui(port, monitor, image, check):
+    gui = WebGUI(port)
+    ok = gui.login()
+    check('login with the factory password', ok)
+    if not ok:
+        return
+    page = gui.request('/index.php')[2]
+    shown = re.search(r'<strong>(\d+(?:\.\d+)+)[^<]*</strong>\s*\(\D*?(\d+)\)', page)
+    shown = '.'.join(shown.groups()) if shown else 'not found'
+    expected = re.search(r'-(\d+(?:\.\d+){4})\.(?:iso|img)$', image)
+    if expected:
+        check('version and revision of the release', shown == expected.group(1), '(%s)' % shown)
+    logged = record_php_errors(gui, monitor)
+    check('PHP errors are recorded', logged)
+    seen, broken = visit_pages(gui)
+    check('all pages open (%d)' % len(seen), len(seen) > 50 and not broken, ' '.join(broken[:10]))
+    if not logged:
+        return
+    log = gui.execute('txtCommand', 'cat ' + PHP_LOG)
+    messages = sorted({re.sub(r'^\[[^]]*\] ', '', line) for line in log.splitlines()
+                       if re.search(r'\] PHP ', line) and 'boot-test-canary' not in line})
+    fatal = [m for m in messages if re.match(r'PHP (Fatal|Parse|Recoverable|Catchable)', m)]
+    check('no fatal PHP error', not fatal, '; '.join(fatal[:5]))
+    for message in [m for m in messages if m not in fatal][:30]:
+        check('does not fail the test', True, message, warn=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('image', help='ISO, or raw disk image for --media usb')
@@ -102,9 +227,9 @@ def main():
     qemu = subprocess.Popen(cmd)
     start, failed, checks, shot = time.time(), [], [], 15
 
-    def check(name, ok, detail=''):
-        print('%-4s %s %s' % ('ok' if ok else 'FAIL', name, detail), flush=True)
-        checks.append({'name': name, 'ok': ok, 'detail': detail})
+    def check(name, ok, detail='', warn=False):
+        print('%-4s %s %s' % ('WARN' if warn else 'ok' if ok else 'FAIL', name, detail), flush=True)
+        checks.append({'name': name, 'ok': ok, 'detail': detail, 'warn': warn})
         if not ok:
             failed.append(name)
 
@@ -135,6 +260,11 @@ def main():
             for page in REMOVED_PAGES:
                 status = get(port, '/' + page)[0]
                 check('removed page ' + page, status == 404, '(%d)' % status)
+            try:
+                check_webgui(port, monitor, os.path.basename(args.image), check)
+            except (OSError, http.client.HTTPException) as error:
+                check('WebGUI pages', False, '(%s)' % type(error).__name__)
+            screenshot(monitor, outdir, 'console')
     finally:
         qemu.kill()
         qemu.wait()

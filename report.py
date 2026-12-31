@@ -31,7 +31,7 @@ def blocks(results, source):
     for r in results:
         out.append('<details%s><summary><b>%s</b> %s (%s)</summary>'
                    % ('' if r['ok'] else ' open', 'OK' if r['ok'] else 'FAIL', html.escape(r['image']), r['firmware']))
-        out.append('<ul>%s</ul>' % ''.join('<li>%s %s %s</li>' % ('OK' if c['ok'] else 'FAIL', html.escape(c['name']),
+        out.append('<ul>%s</ul>' % ''.join('<li>%s %s %s</li>' % ('WARN' if c.get('warn') else 'OK' if c['ok'] else 'FAIL', html.escape(c['name']),
                                                                   html.escape(c['detail'])) for c in r['checks']))
         for shots, width in ((r['shots'], 240), ([r['console']], 720)):
             out.append('<p>%s</p>' % ' '.join(

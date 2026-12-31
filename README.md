@@ -14,6 +14,9 @@ For every image the test checks that
 * the WebGUI answers on the factory address 192.168.1.250,
 * a page of the WebGUI asks for a login,
 * pages which were removed from XigmaNAS are not found,
+* the factory login works and the start page shows the version and revision of the release,
+* every linked page opens, without a fatal PHP error. PHP warnings are listed in the report,
+  they do not fail the test. Forms are not sent,
 * the CD has no WireGuard kernel module (LiveCD only).
 
 Every run writes a summary with the checks and screenshots of the boot, and a `report.html`
