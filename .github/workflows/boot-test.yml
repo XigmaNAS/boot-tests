@@ -66,16 +66,16 @@ jobs:
           mkdir image && cd image
           gh release download "$TAG" -R XigmaNAS/xigmanas -p "$ASSET" -p '*CHECKSUM'
           sha512sum --check --ignore-missing ./*CHECKSUM
-      - name: No WireGuard module on the CD
-        if: matrix.boot.media == 'cdrom'
-        run: |
-          bsdtar -tf image/*.iso > files.txt
-          ! grep -i 'if_wg' files.txt
       - name: Boot and check the WebGUI
         run: |
           if [ "${{ matrix.boot.media }}" = usb ]; then gunzip image/*.img.gz; fi
           image=$(find image -name '*.iso' -o -name '*.img')
           python3 boot_test.py "$image" --media ${{ matrix.boot.media }} --firmware ${{ matrix.boot.firmware }}
+      - name: No WireGuard module on the CD
+        if: always() && matrix.boot.media == 'cdrom'
+        run: |
+          bsdtar -tf image/*.iso > files.txt
+          ! grep -i 'if_wg' files.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
