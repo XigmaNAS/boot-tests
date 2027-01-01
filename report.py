@@ -23,10 +23,10 @@ def label(path):
 def blocks(results, source):
     """The same HTML is valid in the summary of GitHub and in a file, only the images differ."""
     out = ['<h2>Boot test: %d of %d images passed</h2>' % (sum(r['ok'] for r in results), len(results)),
-           '<table><tr><th>Image</th><th>Firmware</th><th>Result</th></tr>']
+           '<table><tr><th>Image</th><th>Test</th><th>Firmware</th><th>Result</th></tr>']
     for r in results:
-        out.append('<tr><td>%s</td><td>%s</td><td>%s</td></tr>'
-                   % (html.escape(r['image']), r['firmware'], 'OK' if r['ok'] else 'FAIL'))
+        out.append('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>'
+                   % (html.escape(r['image']), html.escape(r.get('media', '')), r['firmware'], 'OK' if r['ok'] else 'FAIL'))
     out.append('</table>')
     for r in results:
         out.append('<details%s><summary><b>%s</b> %s (%s)</summary>'

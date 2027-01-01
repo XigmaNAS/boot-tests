@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Install an old XigmaNAS release on an empty disk (ZFS, GPT), upgrade it in the WebGUI
-with a full .txz and check that it comes back with the new revision and the same settings. Then upload a broken
+"""Install an old XigmaNAS release on an empty disk (ZFS or embedded, GPT), upgrade it in the
+WebGUI and check that it comes back with the new revision and the same settings. Then upload a broken
 file and check that the WebGUI says why the upgrade failed (a warning while it does not).
 """
 import argparse, html, http.client, json, os, re, shutil, socket, subprocess, sys, time
 
 from boot_test import WebGUI, screenshot, sendkeys
 
-# Answers of the console installer: menu 9, full install on ZFS, one disk, then the defaults.
-INSTALLER = ['9 ret', '6 ret', '1 ret', 'spc ret'] + ['ret'] * 7
+# Answers of the console installer, menu 9 of the LiveCD. zfs: one disk, then the defaults.
+# embedded: GPT, the defaults, and the data partition takes the rest of the disk.
+INSTALLERS = {
+    'zfs': ['9 ret', '6 ret', '1 ret', 'spc ret'] + ['ret'] * 7,
+    'embedded': ['9 ret', '1 ret', '1 ret'] + ['ret'] * 5 + ['shift-a shift-l shift-l ret'],
+}# Upgrade of an embedded installation from the console of the newer LiveCD: menu 9, upgrade embedded,
+# OK the notice, yes this is the installation, the first medium. The copy follows.
+CONSOLE_UPGRADE = ['9 ret', '2 ret', 'ret', 'ret', 'ret']
+
 ERRORS = (OSError, http.client.HTTPException)
 # a setting which is not the factory one, it has to survive the upgrade
 MARKER = 'boottest-kept'
@@ -24,13 +31,17 @@ class Machine:
             s.bind(('127.0.0.1', 0))
             self.port = s.getsockname()[1]
         self.qemu = None
+        self.disks, self.bios = [self.disk], None       # more disks, or UEFI firmware for the next start
 
     def start(self, cdrom=None):
         cmd = ['qemu-system-x86_64', '-m', str(self.args.memory), '-smp', '2', '-display', 'none', '-vga', 'std',
                '-monitor', 'unix:%s,server,nowait' % self.monitor,
                '-netdev', 'user,id=n0,net=192.168.1.0/24,host=192.168.1.2,dhcpstart=192.168.1.100,'
                'restrict=on,hostfwd=tcp:127.0.0.1:%d-192.168.1.250:80' % self.port,
-               '-device', 'e1000,netdev=n0', '-drive', 'if=ide,format=qcow2,file=' + self.disk]
+               '-device', 'e1000,netdev=n0']
+        for index, disk in enumerate(self.disks):
+            cmd += ['-drive', 'if=ide,index=%d,format=qcow2,file=%s' % (index if index < 2 else index + 1, disk)]
+        cmd += ['-bios', self.bios] if self.bios else []
         cmd += ['-accel', 'kvm', '-cpu', 'host'] if self.kvm else ['-accel', 'tcg,thread=multi', '-cpu', 'max']
         cmd += ['-cdrom', cdrom, '-boot', 'd'] if cdrom else ['-boot', 'c']
         self.qemu = subprocess.Popen(cmd)
@@ -45,9 +56,9 @@ class Machine:
     def shot(self, name):
         screenshot(self.monitor, self.outdir, name)
 
-    def wait_revision(self, revision=None):
+    def wait_revision(self, revision=None, wait=None):
         """Wait until the WebGUI accepts the login, and until /etc/prd.revision is <revision> if given."""
-        limit = time.time() + (900 if self.kvm else 3600)
+        limit = time.time() + (wait or (900 if self.kvm else 3600))
         found = ''
         while time.time() < limit and self.qemu.poll() is None:
             try:
@@ -93,8 +104,9 @@ def text(page):
 
 
 def run(machine, args, check):
-    revision = lambda path: re.search(r'(\d+)\.(?:iso|txz)$', path).group(1)
+    revision = lambda path: re.search(r'(\d+)\.(?:iso|txz|img\.xz)$', path).group(1)
     old, new = revision(args.iso), revision(args.firmware_file)
+    console = args.firmware_file.endswith('.iso')
     subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', machine.disk, '24G'], check=True)
 
     machine.start(cdrom=args.iso)
@@ -104,7 +116,7 @@ def run(machine, args, check):
     # the WebGUI answers before the menu of the console reads the keyboard
     time.sleep(60 if machine.kvm else 180)
     machine.shot('menu')
-    for number, keys in enumerate(INSTALLER):
+    for number, keys in enumerate(INSTALLERS[args.type]):
         sendkeys(machine.monitor, *keys.split())
         time.sleep(25)
         machine.shot('install-%02d' % number)
@@ -126,6 +138,8 @@ def run(machine, args, check):
     if not check('a changed setting is saved', saved[-1:] == ['1']):
         return
 
+    if console:
+        return upgrade_from_livecd(machine, args, check, new)
     with open(args.firmware_file, 'rb') as f:
         answer = upload(gui, os.path.basename(args.firmware_file), f.read())
     check('the WebGUI takes the upload', 'firmware' in text(answer).lower())
@@ -134,10 +148,7 @@ def run(machine, args, check):
     machine.shot('upgraded')
     if not check('upgraded to r%s' % new, bool(gui), '(%s)' % (found or 'no WebGUI')):
         return
-    saved = gui.execute('txtCommand', 'grep -c "<hostname>%s</hostname>" /conf/config.xml' % MARKER).split()
-    check('the configuration survives the upgrade', saved[-1:] == ['1'])
-    name = gui.execute('txtCommand', 'hostname').split()
-    check('the setting is applied after the reboot', bool(name) and name[-1].startswith(MARKER), '(%s)' % (name[-1:] or ['?'])[0])
+    check_kept(gui, check)
 
     upload(gui, os.path.basename(args.firmware_file), b'this is not an archive' * 100)
     time.sleep(60)
@@ -148,10 +159,39 @@ def run(machine, args, check):
     check('a broken file: a new login still works', login, '' if login else '(redirect loop)', warn=not login)
 
 
+def check_kept(gui, check):
+    saved = gui.execute('txtCommand', 'grep -c "<hostname>%s</hostname>" /conf/config.xml' % MARKER).split()
+    check('the configuration survives the upgrade', saved[-1:] == ['1'])
+    name = gui.execute('txtCommand', 'hostname').split()
+    check('the setting is applied after the reboot', bool(name) and name[-1].startswith(MARKER), '(%s)' % (name[-1:] or ['?'])[0])
+
+
+def upgrade_from_livecd(machine, args, check, new):
+    machine.stop()
+    machine.start(cdrom=args.firmware_file)
+    gui, _ = machine.wait_revision(new)
+    if not check('the LiveCD of r%s boots with the installed disk' % new, bool(gui)):
+        return
+    time.sleep(60 if machine.kvm else 180)
+    for number, keys in enumerate(CONSOLE_UPGRADE):
+        sendkeys(machine.monitor, *keys.split())
+        # the copy starts after the choice of the medium
+        time.sleep((150 if machine.kvm else 420) if number == len(CONSOLE_UPGRADE) - 1 else 25)
+        machine.shot('upgrade-%02d' % number)
+    machine.stop()
+    machine.start()
+    gui, found = machine.wait_revision(new)
+    machine.shot('upgraded')
+    if check('upgraded to r%s' % new, bool(gui), '(%s)' % (found or 'no WebGUI')):
+        check_kept(gui, check)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('iso', help='LiveCD of the release to upgrade from, name ends with .<revision>.iso')
-    p.add_argument('firmware_file', help='full .txz to upgrade to, name ends with .<revision>.txz')
+    p.add_argument('firmware_file', help='full .txz or embedded .img.xz for the WebGUI, or a newer LiveCD for its console, '
+                   'name ends with .<revision>.<ext>')
+    p.add_argument('--type', choices=INSTALLERS, default='zfs', help='kind of installation')
     p.add_argument('--memory', type=int, default=4096)
     p.add_argument('--out', default='result')
     args = p.parse_args()
@@ -180,7 +220,7 @@ def main():
         if os.path.exists(machine.disk):
             os.remove(machine.disk)
     with open(os.path.join(outdir, 'result.json'), 'w') as f:
-        json.dump({'image': os.path.basename(args.firmware_file), 'media': 'upgrade', 'firmware': 'bios',
+        json.dump({'image': os.path.basename(args.firmware_file), 'media': 'upgrade %s %s' % (args.type, 'console' if args.firmware_file.endswith('.iso') else 'webgui'), 'firmware': 'bios',
                    'checks': checks}, f, indent=1)
     print('RESULT: %s' % ('FAILED: ' + ', '.join(failed) if failed else 'PASSED'))
     return 1 if failed else 0

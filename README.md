@@ -21,12 +21,22 @@ For every image the test checks that
   they do not fail the test. Forms are not sent,
 * the CD has no WireGuard kernel module (LiveCD only).
 
+With the LiveCD it also
+
+* enables SSH, FTP, SMB, rsync and NFS and checks that they listen, and uses a ZFS pool
+  (`services_test.py`),
+* saves the settings pages without changing them (`forms_test.py`),
+* installs on ZFS as a mirror (booted with UEFI), as RAIDZ1 and on a MBR disk, and boots what
+  was installed (`install_test.py`). ZFS on MBR does not boot today, which is a warning,
+* installs the release of 14.5 and upgrades it to the newest nightly: ZFS in the WebGUI, embedded
+  in the WebGUI and embedded from the console of the new LiveCD (`upgrade_test.py`).
+
 Every run writes a summary with the checks and screenshots of the boot, and a `report.html`
 artifact. The screenshots of the last 20 runs are on the branch `ci-screenshots`.
 
 The guest runs in a private user mode network without access to the outside.
-A virtual machine says nothing about real disk controllers or network cards, and the
-`embedded` and `full` images are not tested.
+A virtual machine says nothing about real disk controllers or network cards. An upgrade from
+the console of a ZFS or `full` installation is not tested.
 
 ## Read the result
 
@@ -36,7 +46,7 @@ The summary of a run has one row per image and, below it, every check:
 |---|---|
 | `OK` | the check passed |
 | `FAIL` | the image is not as expected, the run is red |
-| `WARN` | PHP logged a warning on a page, the run stays green |
+| `WARN` | a PHP warning on a page, or a known failure: the run stays green |
 
 PHP does not log errors in XigmaNAS. The test switches the log on inside the virtual machine
 only, and raises one warning on purpose to make sure the log works.
