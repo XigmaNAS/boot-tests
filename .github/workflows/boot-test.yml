@@ -82,8 +82,79 @@ jobs:
           name: ${{ matrix.tag }}-${{ matrix.boot.media }}-${{ matrix.boot.firmware }}
           path: result/
 
+  services:
+    needs: releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.releases.outputs.tags) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install QEMU and allow KVM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends qemu-system-x86 qemu-utils
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Download the LiveCD and check its sum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ matrix.tag }}
+        run: |
+          mkdir image && cd image
+          gh release download "$TAG" -R XigmaNAS/xigmanas -p '*-LiveCD-[0-9]*.iso' -p '*CHECKSUM'
+          sha512sum --check --ignore-missing ./*CHECKSUM
+      - name: Enable the services and use ZFS
+        run: python3 services_test.py image/*.iso
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.tag }}-services
+          path: result/
+
+  upgrade:
+    needs: releases
+    # there is no release of 15.2 yet, the upgrade starts from the release of 14.5
+    if: contains(needs.releases.outputs.tags, 'Nightly_Builds-14.5.')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      OLD: XigmaNAS-x64-LiveCD-14.5.0.5.10747.iso
+      OLD_SHA512: fdfce2a03c70333fe9c6743d4ab2433b3c41db96e32a05abc0fcbaf6398bb179489b2e5e554e5e9db3ccb43851546432b905f8c5205f37f2c94a0cdd4196789b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install QEMU and allow KVM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends qemu-system-x86 qemu-utils
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Download the release and the newest nightly of 14.5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGS: ${{ needs.releases.outputs.tags }}
+        run: |
+          mkdir old new
+          curl -fsSL --retry 3 -o "old/$OLD" "https://sourceforge.net/projects/xigmanas/files/XigmaNAS-14.5.0.5/14.5.0.5.10747/$OLD/download"
+          echo "$OLD_SHA512  old/$OLD" | sha512sum --check
+          tag=$(jq -r 'map(select(startswith("Nightly_Builds-14.5."))) | .[0]' <<<"$TAGS")
+          cd new
+          gh release download "$tag" -R XigmaNAS/xigmanas -p '*-full-*.txz' -p '*CHECKSUM'
+          sha512sum --check --ignore-missing ./*CHECKSUM
+      - name: Install, upgrade in the WebGUI and check
+        run: python3 upgrade_test.py "old/$OLD" new/*.txz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: upgrade-14.5
+          path: result/
+
   report:
-    needs: boot
+    needs: [boot, services, upgrade]
     if: always()
     runs-on: ubuntu-24.04
     permissions:
