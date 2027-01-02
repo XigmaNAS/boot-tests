@@ -92,6 +92,42 @@ def sendkeys(monitor, *keys):
             print('cannot type: %s' % error)
 
 
+def screen_text(monitor):
+    """The text on the console: it is in VGA text mode, so the video memory holds the characters."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(20)
+            s.connect(monitor)
+            answer = b''
+            for line in (None, b'xp /4000bx 0xb8000\n'):
+                if line:
+                    s.sendall(line)
+                    answer = b''
+                while not answer.endswith(b'(qemu) '):
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        return ''
+                    answer += chunk
+    except OSError:
+        return ''
+    cells = [int(value, 16) for row in answer.decode(errors='replace').splitlines()
+             if re.match(r'[0-9a-f]{16}:', row) for value in row.split(':', 1)[1].split()]
+    rows = (bytes(cells[start:start + 160:2]).decode('cp437') for start in range(0, len(cells), 160))
+    return '\n'.join(''.join(c if c.isprintable() else ' ' for c in row).rstrip() for row in rows)
+
+
+def wait_screen(monitor, pattern, timeout):
+    """(True, text) as soon as the console shows <pattern>, else (False, the last text)."""
+    limit = time.time() + timeout
+    while True:
+        text = screen_text(monitor)
+        if re.search(pattern, text):
+            return True, text
+        if time.time() > limit:
+            return False, text
+        time.sleep(2)
+
+
 class WebGUI:
     """A logged in administrator, with the factory password of XigmaNAS."""
 

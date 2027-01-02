@@ -5,16 +5,28 @@ file and check that the WebGUI says why the upgrade failed (a warning while it d
 """
 import argparse, html, http.client, json, os, re, shutil, socket, subprocess, sys, time
 
-from boot_test import WebGUI, screenshot, sendkeys
+from boot_test import WebGUI, screenshot, sendkeys, wait_screen
 
-# Answers of the console installer, menu 9 of the LiveCD. zfs: one disk, then the defaults.
-# embedded: GPT, the defaults, and the data partition takes the rest of the disk.
+# The console installer, menu 9 of the LiveCD: the screen which has to show, and what to type on it.
+# The last entry of a list is the message at the end, with nothing to type.
+MENU = [(r'9\) Install', '9 ret')]
+# zfs: one disk, then the defaults. embedded: GPT, the defaults, the data partition takes the rest.
 INSTALLERS = {
-    'zfs': ['9 ret', '6 ret', '1 ret', 'spc ret'] + ['ret'] * 7,
-    'embedded': ['9 ret', '1 ret', '1 ret'] + ['ret'] * 5 + ['shift-a shift-l shift-l ret'],
-}# Upgrade of an embedded installation from the console of the newer LiveCD: menu 9, upgrade embedded,
-# OK the notice, yes this is the installation, the first medium. The copy follows.
-CONSOLE_UPGRADE = ['9 ret', '2 ret', 'ret', 'ret', 'ret']
+    'zfs': MENU + [('Install & Upgrade Menu', '6 ret'), ('XigmaNAS Installer Options', '1 ret'),
+                   ('Choose destination drive', 'spc ret'), ('Pool Name', 'ret'), ('Customize Swap size', 'ret'),
+                   ('Customize zroot pool partition', 'ret'), ('Create user Dataset', 'ret'),
+                   ('Boot mode selection', 'ret'), ('Encryption option', 'ret'),
+                   ('Proceed with XigmaNAS RootOnZFS', 'ret'), ('Successfully Installed', None)],
+    'embedded': MENU + [('Install & Upgrade Menu', '1 ret'), ('Embedded Install Options', '1 ret'),
+                        ('Embedded Installation', 'ret'), ('Choose Source', 'ret'), ('Choose Destination', 'ret'),
+                        ('size of the OS partition', 'ret'), ('size of the SWAP partition', 'ret'),
+                        ('size of the DATA partition', 'shift-a shift-l shift-l ret'),
+                        ('has been installed on', None)],
+}
+# Upgrade of an embedded installation from the console of the newer LiveCD.
+CONSOLE_UPGRADE = MENU + [('Install & Upgrade Menu', '2 ret'), (r'This will .Upgrade', 'ret'),
+                          ('has been detected on device', 'ret'), ('Choose installation media', 'ret'),
+                          ('has been upgraded', None)]
 
 ERRORS = (OSError, http.client.HTTPException)
 # a setting which is not the factory one, it has to survive the upgrade
@@ -47,9 +59,14 @@ class Machine:
         self.qemu = subprocess.Popen(cmd)
 
     def stop(self):
-        if self.qemu:
-            self.qemu.kill()
-            self.qemu.wait()
+        if self.qemu and self.qemu.poll() is None:
+            # quit writes the disks out, unlike a kill
+            sendkeys_quit(self.monitor)
+            try:
+                self.qemu.wait(60)
+            except subprocess.TimeoutExpired:
+                self.qemu.kill()
+                self.qemu.wait()
         if os.path.exists(self.monitor):
             os.remove(self.monitor)
 
@@ -103,6 +120,23 @@ def text(page):
     return ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', page)).split())
 
 
+def drive(machine, steps, name, check):
+    """Answer the screens of the console, each one only when it shows. The screenshots are <name>-NN."""
+    for number, (title, keys) in enumerate(steps):
+        # the first screen waits for the system to boot, the last one for the copy of the files
+        slow = number in (0, len(steps) - 1)
+        found, seen = wait_screen(machine.monitor, title, (1200 if slow else 180) * (1 if machine.kvm else 3))
+        machine.shot('%s-%02d' % (name, number))
+        if not found:
+            lines = [' '.join(re.sub(r'[\u2500-\u259f]', ' ', line).split()) for line in seen.splitlines()]
+            return check('the console shows "%s"' % title, False, '(it shows: %s)' % ' / '.join(filter(None, lines))[:300])
+        if keys:
+            time.sleep(2)
+            sendkeys(machine.monitor, *keys.split())
+    time.sleep(5)
+    return True
+
+
 def run(machine, args, check):
     revision = lambda path: re.search(r'(\d+)\.(?:iso|txz|img\.xz)$', path).group(1)
     old, new = revision(args.iso), revision(args.firmware_file)
@@ -113,15 +147,8 @@ def run(machine, args, check):
     gui, _ = machine.wait_revision()
     if not check('the LiveCD of r%s boots' % old, bool(gui)):
         return
-    # the WebGUI answers before the menu of the console reads the keyboard
-    time.sleep(60 if machine.kvm else 180)
-    machine.shot('menu')
-    for number, keys in enumerate(INSTALLERS[args.type]):
-        sendkeys(machine.monitor, *keys.split())
-        time.sleep(25)
-        machine.shot('install-%02d' % number)
-    time.sleep(150 if machine.kvm else 420)
-    machine.shot('install-done')
+    if not drive(machine, INSTALLERS[args.type], 'install', check):
+        return
     machine.stop()
     written = os.path.getsize(machine.disk) // 2**20
     if not check('the installer wrote the disk', written > 300, '(%d MiB)' % written):
@@ -172,18 +199,25 @@ def upgrade_from_livecd(machine, args, check, new):
     gui, _ = machine.wait_revision(new)
     if not check('the LiveCD of r%s boots with the installed disk' % new, bool(gui)):
         return
-    time.sleep(60 if machine.kvm else 180)
-    for number, keys in enumerate(CONSOLE_UPGRADE):
-        sendkeys(machine.monitor, *keys.split())
-        # the copy starts after the choice of the medium
-        time.sleep((150 if machine.kvm else 420) if number == len(CONSOLE_UPGRADE) - 1 else 25)
-        machine.shot('upgrade-%02d' % number)
+    if not drive(machine, CONSOLE_UPGRADE, 'upgrade', check):
+        return
     machine.stop()
     machine.start()
     gui, found = machine.wait_revision(new)
     machine.shot('upgraded')
     if check('upgraded to r%s' % new, bool(gui), '(%s)' % (found or 'no WebGUI')):
         check_kept(gui, check)
+
+
+def sendkeys_quit(monitor):
+    try:
+        with socket.socket(socket.AF_UNIX) as c:
+            c.settimeout(20)
+            c.connect(monitor)
+            c.sendall(b'quit\n')
+            time.sleep(1)
+    except OSError:
+        pass
 
 
 def main():

@@ -2,22 +2,33 @@
 """Install a XigmaNAS LiveCD on ZFS with a given layout and partition scheme, boot the
 installed disks with BIOS or UEFI and check the pool.
 """
-import argparse, json, os, re, subprocess, sys, time
+import argparse, json, os, re, subprocess, sys
 
-from boot_test import sendkeys
-from upgrade_test import ERRORS, Machine
+from upgrade_test import ERRORS, INSTALLERS, Machine, drive
 
 # layout: (entry of the installer menu, number of disks)
 LAYOUTS = {'stripe': ('1', 1), 'mirror': ('2', 2), 'raidz1': ('4', 3)}
 
 
-def keys(layout, scheme):
+# typed on the keyboard of the machine, one key each
+PASSPHRASE = ' '.join('boottest') + ' ret'
+
+
+def steps(layout, scheme, geli=False):
     entry, count = LAYOUTS[layout]
-    disks = ' down '.join(['spc'] * count) + ' ret'
-    boot = '3 spc ret' if scheme == 'mbr' else 'ret'        # default: GPT for BIOS and UEFI
-    # menu, ZFS installer, layout, disks, pool name, swap, partition size, dataset, boot mode, encryption, yes
-    swap = ['ret', 'ret'] if count > 1 else ['ret']          # several disks: also the swap mode
-    return ['9 ret', '6 ret', entry + ' ret', disks, 'ret'] + swap + ['ret', 'ret', boot, 'ret', 'ret']
+    answers = dict(INSTALLERS['zfs'])
+    answers['XigmaNAS Installer Options'] = entry + ' ret'
+    answers['Choose destination drive'] = ' down '.join(['spc'] * count) + ' ret'
+    if scheme == 'mbr':                                     # default: GPT for BIOS and UEFI
+        answers['Boot mode selection'] = '3 spc ret'
+    result = list(answers.items())
+    if geli:                                                # encrypted disks, the passphrase twice
+        at = [title for title, _ in result].index('Encryption option')
+        result[at:at + 1] = [('Encryption option', 'spc ret'), ('strong passphrase', PASSPHRASE),
+                             ('Re-enter password', PASSPHRASE)]
+    if count > 1:                                           # several disks: also the swap mode
+        result.insert([title for title, _ in result].index('Customize Swap size') + 1, ('System Swap Mode', 'ret'))
+    return result
 
 
 def run(machine, args, check):
@@ -28,19 +39,16 @@ def run(machine, args, check):
     machine.start(cdrom=args.iso)
     if not check('the LiveCD boots', bool(machine.wait_revision()[0])):
         return
-    time.sleep(60 if machine.kvm else 180)
-    for number, line in enumerate(keys(args.layout, args.scheme)):
-        sendkeys(machine.monitor, *line.split())
-        time.sleep(25)
-        machine.shot('install-%02d' % number)
-    time.sleep(150 if machine.kvm else 420)
-    machine.shot('install-done')
+    if not drive(machine, steps(args.layout, args.scheme, args.geli), 'install', check):
+        return
     machine.stop()
     written = sum(os.path.getsize(d) for d in machine.disks) // 2**20
     if not check('the installer wrote the disks', written > 300, '(%d MiB)' % written):
         return
     machine.bios = args.ovmf if args.firmware == 'uefi' else None
     machine.start()
+    if args.geli and not drive(machine, [('(?i)passphrase.*:', PASSPHRASE)], 'passphrase', check):
+        return
     # a known failure does not deserve the whole wait
     gui, found = machine.wait_revision(wait=(300 if machine.kvm else 900) if args.known_failure else None)
     machine.shot('installed')
@@ -59,6 +67,7 @@ def main():
     p.add_argument('iso')
     p.add_argument('--layout', choices=LAYOUTS, default='mirror')
     p.add_argument('--scheme', choices=['gpt', 'mbr'], default='gpt')
+    p.add_argument('--geli', action='store_true', help='encrypt the disks')
     p.add_argument('--firmware', choices=['bios', 'uefi'], default='bios')
     p.add_argument('--ovmf', default='/usr/share/ovmf/OVMF.fd')
     p.add_argument('--known-failure', action='store_true', help='a failed boot is a warning')
@@ -91,7 +100,7 @@ def main():
             if os.path.exists(disk):
                 os.remove(disk)
     with open(os.path.join(outdir, 'result.json'), 'w') as f:
-        json.dump({'image': os.path.basename(args.iso), 'media': 'install %s %s' % (args.layout, args.scheme),
+        json.dump({'image': os.path.basename(args.iso), 'media': 'install %s %s%s' % (args.layout, args.scheme, ' geli' if args.geli else ''),
                    'firmware': args.firmware, 'checks': checks}, f, indent=1)
     print('RESULT: %s' % ('FAILED: ' + ', '.join(failed) if failed else 'PASSED'))
     return 1 if failed else 0

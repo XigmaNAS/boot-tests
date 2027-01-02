@@ -11,13 +11,14 @@ def load(root):
         result['dir'] = os.path.relpath(folder, root)
         result['shots'] = sorted(glob.glob(os.path.join(folder, 'boot-*.png')))
         result['console'] = os.path.join(folder, 'console.png')
+        result['steps'] = sorted(glob.glob(os.path.join(folder, 'install-*.png'))) + sorted(glob.glob(os.path.join(folder, 'upgrade-*.png')))
         result['ok'] = bool(result['checks']) and all(c['ok'] for c in result['checks'])
         yield result
 
 
 def label(path):
     name = os.path.splitext(os.path.basename(path))[0]
-    return name if name == 'console' else '%d s' % int(name.split('-')[1])
+    return '%d s' % int(name.split('-')[1]) if name.startswith('boot-') else name
 
 
 def blocks(results, source):
@@ -33,7 +34,7 @@ def blocks(results, source):
                    % ('' if r['ok'] else ' open', 'OK' if r['ok'] else 'FAIL', html.escape(r['image']), r['firmware']))
         out.append('<ul>%s</ul>' % ''.join('<li>%s %s %s</li>' % ('WARN' if c.get('warn') else 'OK' if c['ok'] else 'FAIL', html.escape(c['name']),
                                                                   html.escape(c['detail'])) for c in r['checks']))
-        for shots, width in ((r['shots'], 240), ([r['console']], 720)):
+        for shots, width in ((r['shots'], 240), (r['steps'], 240), ([r['console']], 720)):
             out.append('<p>%s</p>' % ' '.join(
                 '<img src="%s" width="%d" alt="%s" title="%s">' % (source(r, p), width, label(p), label(p))
                 for p in shots if os.path.exists(p)))
