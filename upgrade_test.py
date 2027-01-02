@@ -23,14 +23,22 @@ INSTALLERS = {
                         ('size of the DATA partition', 'shift-a shift-l shift-l ret'),
                         ('has been installed on', None)],
 }
-# Upgrade of an embedded installation from the console of the newer LiveCD.
-CONSOLE_UPGRADE = MENU + [('Install & Upgrade Menu', '2 ret'), (r'This will .Upgrade', 'ret'),
-                          ('has been detected on device', 'ret'), ('Choose installation media', 'ret'),
-                          ('has been upgraded', None)]
+# Upgrade from the console of the newer LiveCD.
+CONSOLE_UPGRADE = {
+    'zfs': MENU + [('Install & Upgrade Menu', '6 ret'), ('XigmaNAS Installer Options', '7 ret'), ('Pool Name', 'ret'),
+                   ('proceed with zroot import', 'y ret'), ('Select Boot Environment', 'spc ret'),
+                   ('Proceed with XigmaNAS RootOnZFS Upgrade', 'ret'), ('Successfully Upgraded', None)],
+    'embedded': MENU + [('Install & Upgrade Menu', '2 ret'), (r'This will .Upgrade', 'ret'),
+                        ('has been detected on device', 'ret'), ('Choose installation media', 'ret'),
+                        ('has been upgraded', None)],
+}
 
 ERRORS = (OSError, http.client.HTTPException)
 # a setting which is not the factory one, it has to survive the upgrade
 MARKER = 'boottest-kept'
+# files of older releases which an upgrade of a ZFS installation has to remove, and one it has to keep
+OBSOLETE = ['/usr/local/www/novnc', '/usr/local/lib/private', '/usr/local/lib/libFLAC.so.8', '/usr/local/lib/shared-modules']
+OWN = '/usr/local/lib/boottest-own'
 
 
 class Machine:
@@ -52,7 +60,14 @@ class Machine:
                'restrict=on,hostfwd=tcp:127.0.0.1:%d-192.168.1.250:80' % self.port,
                '-device', 'e1000,netdev=n0']
         for index, disk in enumerate(self.disks):
-            cmd += ['-drive', 'if=ide,index=%d,format=qcow2,file=%s' % (index if index < 2 else index + 1, disk)]
+            if len(self.disks) > 3:                         # IDE has four places and the CD takes one
+                cmd += ['-drive', 'if=none,id=d%d,format=qcow2,file=%s' % (index, disk),
+                        '-device', 'ide-hd,drive=d%d,bus=ahci.%d' % (index, index)]
+            else:
+                cmd += ['-drive', 'if=ide,index=%d,format=qcow2,file=%s' % (index if index < 2 else index + 1, disk)]
+        if len(self.disks) > 3:
+            at = cmd.index('-drive')
+            cmd[at:at] = ['-device', 'ich9-ahci,id=ahci']
         cmd += ['-bios', self.bios] if self.bios else []
         cmd += ['-accel', 'kvm', '-cpu', 'host'] if self.kvm else ['-accel', 'tcg,thread=multi', '-cpu', 'max']
         cmd += ['-cdrom', cdrom, '-boot', 'd'] if cdrom else ['-boot', 'c']
@@ -69,6 +84,15 @@ class Machine:
                 self.qemu.wait()
         if os.path.exists(self.monitor):
             os.remove(self.monitor)
+
+    def shutdown(self, gui):
+        """Shut the guest down: stopped hard it may keep a lock of the configuration, which stops the next boot."""
+        gui.execute('txtCommand', '/sbin/shutdown -p now')
+        try:
+            self.qemu.wait(600)
+        except subprocess.TimeoutExpired:
+            pass
+        self.stop()
 
     def shot(self, name):
         screenshot(self.monitor, self.outdir, name)
@@ -165,8 +189,12 @@ def run(machine, args, check):
     if not check('a changed setting is saved', saved[-1:] == ['1']):
         return
 
+    if args.type == 'zfs':
+        gui.execute('txtCommand', 'mkdir -p %s %s %s; touch %s %s' % (OBSOLETE[0], OBSOLETE[1], OBSOLETE[3], OBSOLETE[2], OWN))
+        if not check('old files are planted', len(present(gui)) == len(OBSOLETE) + 1):
+            return
     if console:
-        return upgrade_from_livecd(machine, args, check, new)
+        return upgrade_from_livecd(machine, gui, args, check, new)
     with open(args.firmware_file, 'rb') as f:
         answer = upload(gui, os.path.basename(args.firmware_file), f.read())
     check('the WebGUI takes the upload', 'firmware' in text(answer).lower())
@@ -176,6 +204,8 @@ def run(machine, args, check):
     if not check('upgraded to r%s' % new, bool(gui), '(%s)' % (found or 'no WebGUI')):
         return
     check_kept(gui, check)
+    if args.type == 'zfs':
+        check_obsolete(gui, check)
 
     upload(gui, os.path.basename(args.firmware_file), b'this is not an archive' * 100)
     time.sleep(60)
@@ -193,13 +223,26 @@ def check_kept(gui, check):
     check('the setting is applied after the reboot', bool(name) and name[-1].startswith(MARKER), '(%s)' % (name[-1:] or ['?'])[0])
 
 
-def upgrade_from_livecd(machine, args, check, new):
-    machine.stop()
+def present(gui):
+    out = gui.execute('txtCommand', 'for f in %s %s; do [ -e $f ] && echo "is:$f:"; done; true' % (' '.join(OBSOLETE), OWN))
+    return [f for f in OBSOLETE + [OWN] if 'is:%s:' % f in out]
+
+
+def check_obsolete(gui, check):
+    found = present(gui)
+    left = [f for f in found if f != OWN]
+    # the nightly builds before r10991 do not remove them yet
+    check('the upgrade removes obsolete files', not left, '(left: %s)' % ' '.join(left) if left else '', warn=bool(left))
+    check('the upgrade keeps other files', OWN in found)
+
+
+def upgrade_from_livecd(machine, gui, args, check, new):
+    machine.shutdown(gui)
     machine.start(cdrom=args.firmware_file)
     gui, _ = machine.wait_revision(new)
     if not check('the LiveCD of r%s boots with the installed disk' % new, bool(gui)):
         return
-    if not drive(machine, CONSOLE_UPGRADE, 'upgrade', check):
+    if not drive(machine, CONSOLE_UPGRADE[args.type], 'upgrade', check):
         return
     machine.stop()
     machine.start()
@@ -207,6 +250,8 @@ def upgrade_from_livecd(machine, args, check, new):
     machine.shot('upgraded')
     if check('upgraded to r%s' % new, bool(gui), '(%s)' % (found or 'no WebGUI')):
         check_kept(gui, check)
+        if args.type == 'zfs':
+            check_obsolete(gui, check)
 
 
 def sendkeys_quit(monitor):

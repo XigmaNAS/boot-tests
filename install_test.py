@@ -7,7 +7,9 @@ import argparse, json, os, re, subprocess, sys
 from upgrade_test import ERRORS, INSTALLERS, Machine, drive
 
 # layout: (entry of the installer menu, number of disks)
-LAYOUTS = {'stripe': ('1', 1), 'mirror': ('2', 2), 'raidz1': ('4', 3)}
+# the entry of the installer menu and the number of disks
+LAYOUTS = {'stripe': ('1', 1), 'mirror': ('2', 2), 'raid10': ('3', 4), 'raidz1': ('4', 3), 'raidz2': ('5', 4),
+           'raidz3': ('6', 5)}
 
 
 # typed on the keyboard of the machine, one key each
@@ -54,12 +56,26 @@ def run(machine, args, check):
     machine.shot('installed')
     if not check('the installed system boots (%s)' % args.firmware, bool(gui), '(r%s)' % found):
         return
+    # the keys for an entry which the menu does not offer leave the default, without any error
+    table = args.scheme.upper()
+    check('the disk has a %s partition table' % table, table in gui.execute('txtCommand', 'gpart show').split())
     status = gui.execute('txtCommand', 'zpool status zroot')
     check('the pool is online', 'state: ONLINE' in status)
     # the installer labels the partitions gpt/sysdisk0, gpt/sysdisk1, ...
     members = len(re.findall(r'^\s*(?:gpt/sysdisk\d+|ada\d+\w*)', status, re.M))
-    wanted = args.layout if args.layout != 'stripe' else ''
-    check('the layout is %s on %d disks' % (args.layout, count), members == count and wanted in status, '(%d)' % members)
+    # zpool shows RAID10 as two mirrors
+    wanted = {'stripe': [], 'raid10': ['mirror-0', 'mirror-1']}.get(args.layout, [args.layout])
+    check('the layout is %s on %d disks' % (args.layout, count),
+          members == count and all(w in status for w in wanted), '(%d)' % members)
+    if args.stale_lock:
+        # what a power cut leaves behind when the configuration was in use
+        gui.execute('txtCommand', 'touch /var/run/config.lock; sync')
+        machine.stop()
+        machine.start()
+        gui, found = machine.wait_revision(wait=600 if machine.kvm else 1500)
+        machine.shot('stale-lock')
+        # a warning until the fix is in the nightly builds
+        check('it boots with a stale lock of the configuration', bool(gui), '' if gui else '(it hangs)', warn=not gui)
 
 
 def main():
@@ -70,6 +86,7 @@ def main():
     p.add_argument('--geli', action='store_true', help='encrypt the disks')
     p.add_argument('--firmware', choices=['bios', 'uefi'], default='bios')
     p.add_argument('--ovmf', default='/usr/share/ovmf/OVMF.fd')
+    p.add_argument('--stale-lock', action='store_true', help='boot again with a lock of the configuration left over')
     p.add_argument('--known-failure', action='store_true', help='a failed boot is a warning')
     p.add_argument('--memory', type=int, default=4096)
     p.add_argument('--out', default='result')

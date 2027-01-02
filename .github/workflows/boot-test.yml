@@ -129,6 +129,7 @@ jobs:
           - { name: zfs-webgui, type: zfs, asset: '*-full-*.txz', file: '*.txz' }
           - { name: embedded-webgui, type: embedded, asset: '*-embedded-*.img.xz', file: '*.img.xz' }
           - { name: embedded-console, type: embedded, asset: '*-LiveCD-[0-9]*.iso', file: '*.iso' }
+          - { name: zfs-console, type: zfs, asset: '*-LiveCD-[0-9]*.iso', file: '*.iso' }
     env:
       OLD: XigmaNAS-x64-LiveCD-14.5.0.5.10747.iso
       OLD_SHA512: fdfce2a03c70333fe9c6743d4ab2433b3c41db96e32a05abc0fcbaf6398bb179489b2e5e554e5e9db3ccb43851546432b905f8c5205f37f2c94a0cdd4196789b
@@ -204,8 +205,11 @@ jobs:
       matrix:
         tag: ${{ fromJSON(needs.releases.outputs.tags) }}
         disks:
-          - { layout: mirror, scheme: gpt, firmware: uefi }
+          - { layout: mirror, scheme: gpt, firmware: uefi, extra: --stale-lock }
           - { layout: raidz1, scheme: gpt, firmware: bios }
+          - { layout: raid10, scheme: gpt, firmware: bios }
+          - { layout: raidz2, scheme: gpt, firmware: bios }
+          - { layout: raidz3, scheme: gpt, firmware: bios }
           # the installer finishes and the disk does not boot, a warning until this is fixed
           - { layout: stripe, scheme: mbr, firmware: bios, extra: --known-failure }
     steps:
@@ -226,6 +230,8 @@ jobs:
           gh release download "$TAG" -R XigmaNAS/xigmanas -p '*-LiveCD-[0-9]*.iso' -p '*CHECKSUM'
           sha512sum --check --ignore-missing ./*CHECKSUM
       - name: Install on ZFS and boot the disks
+        # 15.2 has no MBR boot: FreeBSD 15 removed /boot/zfsboot and the installer does not offer it
+        if: ${{ !(matrix.disks.scheme == 'mbr' && startsWith(matrix.tag, 'Nightly_Builds-15.')) }}
         run: |
           python3 install_test.py image/*.iso --layout ${{ matrix.disks.layout }} --scheme ${{ matrix.disks.scheme }} \
             --firmware ${{ matrix.disks.firmware }} ${{ matrix.disks.extra }}

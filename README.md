@@ -26,17 +26,22 @@ With the LiveCD it also
 * enables SSH, FTP, SMB, rsync and NFS and checks that they listen, and uses a ZFS pool
   (`services_test.py`),
 * saves the settings pages without changing them (`forms_test.py`),
-* installs on ZFS as a mirror (booted with UEFI), as RAIDZ1 and on a MBR disk, and boots what
-  was installed (`install_test.py`). ZFS on MBR does not boot today, which is a warning,
+* installs on ZFS as a mirror (booted with UEFI), as RAID10, RAIDZ1, RAIDZ2, RAIDZ3 and on a MBR
+  disk, and boots what was installed (`install_test.py`). MBR is tested on 14.5 only, 15.2 does not offer it. There
+  it does not boot in the builds of today, which is a warning,
+* boots the mirror again with a lock of the configuration left over, as after a power cut. It
+  hangs today, which is a warning,
 * installs the release of 14.5 and upgrades it to the newest nightly: ZFS in the WebGUI, embedded
-  in the WebGUI and embedded from the console of the new LiveCD (`upgrade_test.py`).
+  and embedded, each in the WebGUI and from the console of the new LiveCD. The settings have to
+  survive, and on ZFS the obsolete files of older releases have to be gone, a warning until the
+  nightly builds remove them (`upgrade_test.py`).
 
 Every run writes a summary with the checks and screenshots of the boot, and a `report.html`
 artifact. The screenshots of the last 20 runs are on the branch `ci-screenshots`.
 
 The guest runs in a private user mode network without access to the outside.
 A virtual machine says nothing about real disk controllers or network cards. An upgrade from
-the console of a ZFS or `full` installation is not tested.
+a `full` installation is not tested.
 
 ## Read the result
 
